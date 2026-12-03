@@ -8,6 +8,31 @@ function client() {
   return new OpenCloudSpaces({ base_url: "https://example.invalid", user: "admin", token: "test-token", space: "space$root" });
 }
 
+test("client enforces transport defaults and verifies TLS unless explicitly disabled", () => {
+  const spaces = client();
+  const defaults = spaces.client.defaults;
+  assert.equal(defaults.timeout, 30000);
+  assert.equal(defaults.maxRedirects, 0);
+  assert.equal(defaults.maxContentLength, 5242880);
+  assert.equal(defaults.maxBodyLength, 5242880);
+  assert.equal(defaults.httpsAgent.options.rejectUnauthorized, true);
+  assert.equal(spaces.rejectUnauthorized, true);
+  const local = new OpenCloudSpaces({ base_url: "https://localhost:9200", user: "admin", token: "test-token", space: "space", rejectUnauthorized: false });
+  assert.equal(local.client.defaults.httpsAgent.options.rejectUnauthorized, false);
+  assert.equal(local.rejectUnauthorized, false);
+});
+
+test("file and folder renames refuse to overwrite an existing destination", async () => {
+  const spaces = client();
+  const calls = uploadServer(spaces, () => ({ status: 412 }));
+  for (const operation of [() => spaces.folder.rename("Reports", "Archive"), () => spaces.file.rename("report.txt", "archive.txt")]) {
+    const result = await operation();
+    assert.equal(result.success, false);
+    assert.equal(result.error.code, "PRECONDITION_FAILED");
+  }
+  assert.ok(calls.every(config => config.method === "move" && config.headers.get("Overwrite") === "F"));
+});
+
 function uploadServer(spaces, respond) {
   const calls = [];
   spaces.client.defaults.adapter = async (config) => {
@@ -23,6 +48,84 @@ function uploadServer(spaces, respond) {
 function folderProperties(url, folder = true) {
   return { status: 207, data: `<d:multistatus xmlns:d="DAV:"><d:response><d:href>${url}</d:href><d:propstat><d:prop><d:resourcetype>${folder ? "<d:collection/>" : ""}</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>` };
 }
+
+function statsServer(spaces, { quota = { total: 1000, used: 250, remaining: 750, state: "normal" }, failAt, graph = true, unknownSize = false } = {}) {
+  return uploadServer(spaces, config => {
+    if (config.url === failAt) return { status: 403 };
+    if (config.method === "get") return { status: 200, data: JSON.stringify(graph ? { id: "space$root", name: "Marketing", driveType: "project", quota } : []) };
+    assert.equal(config.headers.get("Depth"), "1");
+    const root = "/dav/spaces/space%24root/";
+    const nested = root + "Reports%20%23/";
+    const entry = (path, folder, size, mime) => `<d:response><d:href>${path}</d:href><d:propstat><d:prop><d:resourcetype>${folder ? "<d:collection/>" : ""}</d:resourcetype>${size === null ? "" : `<d:getcontentlength>${size}</d:getcontentlength>`}<d:getcontenttype>${mime}</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+    const children = config.url === root
+      ? entry(nested, true, 999, "") + entry(root + "photo.png", false, 100, "image/png")
+      : entry(nested + "report.pdf", false, unknownSize ? null : 50, "application/pdf") + entry(nested + "data.bin", false, 0, "application/octet-stream");
+    assert.ok([root, nested].includes(config.url));
+    return { status: 207, data: `<d:multistatus xmlns:d="DAV:">${entry(config.url, true, 999, "")}${children}</d:multistatus>` };
+  });
+}
+
+test("stats reads the configured Graph drive and aggregates nested files without counting the root or folder bytes", async () => {
+  const spaces = client();
+  const calls = statsServer(spaces);
+  const result = await spaces.stats();
+  assert.equal(result.success, true);
+  assert.deepEqual(calls.map(({ method, url }) => [method, url]), [
+    ["get", "/graph/v1.0/drives/space%24root"],
+    ["propfind", "/dav/spaces/space%24root/"],
+    ["propfind", "/dav/spaces/space%24root/Reports%20%23/"],
+  ]);
+  assert.equal(calls[0].responseType, "text");
+  assert.deepEqual(calls[0].auth, { username: "admin", password: "test-token" });
+  assert.equal(result.data.spaceName, "Marketing");
+  assert.deepEqual(result.data.storage, { totalBytes: 1000, usedBytes: 250, remainingBytes: 750, usagePercentage: 25, status: "normal" });
+  assert.deepEqual(result.data.statistics, { totalFiles: 3, totalFolders: 1 });
+  assert.deepEqual(result.data.fileTypes.images, { count: 1, sizeBytes: 100 });
+  assert.deepEqual(result.data.fileTypes.documents, { count: 1, sizeBytes: 50 });
+  assert.deepEqual(result.data.fileTypes.others, { count: 1, sizeBytes: 0 });
+  assert.deepEqual(result.data.fileTypes.audio, { count: 0, sizeBytes: 0 });
+  assert.ok(Number.isFinite(Date.parse(result.data.lastSyncedAt)));
+  assert.equal(result.status, 200);
+  assert.equal(result.requestId, "upload-test");
+  assert.ok(!JSON.stringify(result).includes("test-token"));
+});
+
+test("stats preserves unknown quota and file sizes instead of reporting false zero totals", async () => {
+  const spaces = client();
+  statsServer(spaces, { quota: { total: 0, used: -1, remaining: "invalid" }, unknownSize: true });
+  const result = await spaces.stats();
+  assert.equal(result.success, true);
+  assert.deepEqual(result.data.storage, { totalBytes: 0, usedBytes: null, remainingBytes: null, usagePercentage: null, status: null });
+  assert.deepEqual(result.data.fileTypes.documents, { count: 1, sizeBytes: null });
+  assert.equal(result.data.statistics.totalFiles, 3);
+  assert.ok(result.warnings.some(w => w.property === "quota.used"));
+  assert.ok(result.warnings.some(w => w.property === "fileTypes.documents.sizeBytes"));
+});
+
+test("stats rejects invalid Graph data and stops on Graph or nested listing failures", async () => {
+  for (const options of [{ graph: false }, { failAt: "/graph/v1.0/drives/space%24root" }, { failAt: "/dav/spaces/space%24root/Reports%20%23/" }]) {
+    const spaces = client();
+    const calls = statsServer(spaces, options);
+    const result = await spaces.stats();
+    assert.equal(result.success, false);
+    assert.equal(result.data, null);
+    assert.equal(result.error.code, options.graph === false ? "INVALID_RESPONSE" : "FORBIDDEN");
+    if (options.failAt?.startsWith("/graph") || options.graph === false) assert.equal(calls.length, 1);
+  }
+});
+
+test("stats returns zero counts for an empty space", async () => {
+  const spaces = client();
+  uploadServer(spaces, config => config.method === "get"
+    ? { status: 200, data: JSON.stringify({ id: "space$root" }) }
+    : folderProperties(config.url));
+  const result = await spaces.stats();
+  assert.equal(result.success, true);
+  assert.deepEqual(result.data.statistics, { totalFiles: 0, totalFolders: 0 });
+  assert.equal(result.data.storage.totalBytes, null);
+  assert.ok(result.warnings.length);
+  assert.ok(Object.values(result.data.fileTypes).every(type => type.count === 0 && type.sizeBytes === 0));
+});
 
 test("overwrite false uses an atomic conditional PUT and reports an existing target", async () => {
   const spaces = client();

@@ -1,6 +1,7 @@
 # Open Cloud Spaces
 
-A JavaScript and TypeScript client for the OpenCloud Spaces WebDAV API.
+A JavaScript and TypeScript client for OpenCloud Spaces WebDAV operations and
+Graph storage statistics.
 
 - **Predictable results.** Every method except `file.read()` resolves to the same
   `{ success, status, data, error, warnings, requestId }` shape — no thrown
@@ -21,6 +22,7 @@ Requires **Node.js 22 or newer**.
 - [Paths](#paths)
 - [The result contract](#the-result-contract)
 - [API reference](#api-reference)
+  - [Space statistics](#space-statistics)
   - [Folder methods](#folder-methods)
   - [File methods](#file-methods)
 - [Error codes](#error-codes)
@@ -95,7 +97,8 @@ try {
 
 ## Configuration
 
-The constructor takes a single object. All four fields are required.
+The constructor takes a single object. The four connection fields are required;
+`rejectUnauthorized` is optional and defaults to `true`.
 
 ```ts
 const spaces = new OpenCloudSpaces({
@@ -112,6 +115,10 @@ const spaces = new OpenCloudSpaces({
 | `user`     | `string` | Username, sent via HTTP Basic auth.                   |
 | `token`    | `string` | OpenCloud app token, used as the password.            |
 | `space`    | `string` | Target space ID. Encoded automatically, `$` included. |
+| `rejectUnauthorized` | `boolean` | Verify TLS certificates. Defaults to `true`; use `false` only for local development with self-signed certificates. |
+
+Requests time out after 30 seconds and do not follow redirects. Upload bodies
+and response bodies are limited to 5 MiB (5,242,880 bytes).
 
 Keep credentials in environment variables or a secret manager — never commit them.
 
@@ -151,6 +158,10 @@ not move a resource to a different parent:
 await spaces.file.rename("Reports/old.txt", "new.txt"); // → Reports/new.txt
 await spaces.folder.rename("Reports/2025", "Archive"); // → Reports/Archive
 ```
+
+File and folder renames send `Overwrite: F` to preserve an existing destination.
+If the destination already exists, the server normally returns HTTP `412`,
+reported as a `PRECONDITION_FAILED` result.
 
 Rules the client enforces for you:
 
@@ -216,6 +227,85 @@ resources or the other resource kind. Now use `result.success && !result.data.ex
 to detect a negative check.
 
 ## API reference
+
+### Space statistics
+
+#### `stats(): Promise<OpenCloudResult<SpaceStats>>`
+
+Returns storage quota and recursive file and folder counts for the configured
+`space`, excluding the root folder from the count.
+
+```ts
+const result = await spaces.stats();
+if (result.success) {
+  console.log(result.data.statistics.totalFiles);
+  console.log(result.data.statistics.totalFolders);
+  console.log(result.data.storage.usedBytes);
+  console.log(result.data.storage.usagePercentage);
+  console.log(result.data.fileTypes.images); // { count, sizeBytes }
+} else {
+  console.error(result.error.code, result.error.message);
+}
+```
+
+Example `result.data` from a successful live test against a local OpenCloud
+server (the space ID is replaced with a placeholder):
+
+```json
+{
+  "spaceId": "YOUR_SPACE_ID",
+  "spaceName": "MeraDhan",
+  "spaceType": "project",
+  "lastModified": "2026-11-19T19:17:28.603478505Z",
+  "storage": {
+    "totalBytes": 1000000000,
+    "usedBytes": 175175,
+    "remainingBytes": 999824825,
+    "usagePercentage": 0.0175175,
+    "status": "normal"
+  },
+  "statistics": {
+    "totalFiles": 120,
+    "totalFolders": 33
+  },
+  "fileTypes": {
+    "images": { "count": 1, "sizeBytes": 170823 },
+    "videos": { "count": 0, "sizeBytes": 0 },
+    "documents": { "count": 61, "sizeBytes": 3330 },
+    "audio": { "count": 0, "sizeBytes": 0 },
+    "archives": { "count": 0, "sizeBytes": 0 },
+    "others": { "count": 58, "sizeBytes": 1022 }
+  },
+  "lastSyncedAt": "2026-12-03T10:44:26.464Z"
+}
+```
+
+`data` includes `spaceId`, `spaceName`, `spaceType`, `lastModified`, `storage`
+(`totalBytes`, `usedBytes`, `remainingBytes`, `usagePercentage`, `status`),
+`statistics` (`totalFiles`, `totalFolders`), `fileTypes`, and `lastSyncedAt`.
+File types are grouped by MIME type into `images`, `videos`, `documents`, `audio`,
+`archives`, and `others`; missing or unrecognized MIME types go into `others`.
+Each category has a numeric `count` and a nullable `sizeBytes`. Folder sizes are excluded.
+Unavailable or invalid quota fields and category byte totals are `null`, with
+warnings. Graph JSON containing unsafe numeric literals is rejected by the
+response decoder. Percentage is `null` when total quota is zero or unavailable,
+or used quota is unavailable. All byte values use bytes.
+
+A successful result can still include `PROPERTY_UNAVAILABLE` warnings. In the
+live test, some WebDAV resources returned property-level `404` responses for
+`d:displayname`, `d:getcontentlength`, or `d:getcontenttype`; the overall call
+succeeded with HTTP `200`. Names can fall back to resource paths, and sizes can
+fall back to `oc:size`. If a file's size remains unknown, its category's
+`sizeBytes` is `null`, while its file count is still included. Missing MIME
+types are counted under `others`. Warnings from multiple resources can repeat.
+
+The method requests `/graph/v1.0/drives/{spaceId}`, then lists each directory
+with `Depth: 1` using the configured credentials. It makes one Graph request
+plus one WebDAV request per directory, so large spaces take longer. Any request
+failure returns a failure with no partial totals. On success, `status` and
+`requestId` refer to the Graph response; warnings include all listings.
+Results reflect the traversal time, rather than an atomic snapshot. Membership,
+pending uploads, and deleted items are not counted.
 
 ### Folder methods
 
@@ -450,8 +540,8 @@ TypeScript consumers can import `UploadOptions` to reuse the options type.
 
 #### `file.read(path): Promise<Buffer>`
 
-Downloads the original bytes — byte-for-byte, for every file type and size, with
-no options to configure. XML and JSON files are **not** parsed.
+Downloads the original bytes for any file type, up to the 5 MiB response limit.
+XML and JSON files are **not** parsed.
 
 ```ts
 try {
@@ -675,6 +765,8 @@ import type {
   ExistsData,
   FolderListData,
   FolderListItem,
+  SpaceStats,
+  FileTypeStats,
   FileDownload,
   FileMetadata,
   ResourceMetadata,
@@ -693,9 +785,9 @@ and CommonJS consumers get matching declaration files.
 - Credentials are sent via HTTP Basic auth and never appear in results or errors.
 - XML bodies declaring a DTD or custom entities are rejected as `INVALID_RESPONSE`
   rather than parsed, so hostile bodies cannot trigger entity-expansion attacks.
-- ⚠️ **The bundled HTTPS agent currently sets `rejectUnauthorized: false`** for
-  local development against self-signed certificates. This disables TLS
-  certificate verification and **must be secured before production use**.
+- TLS certificates are verified by default. Setting `rejectUnauthorized: false`
+  in the constructor disables verification for local self-signed servers; keep
+  verification enabled in production.
 
 ## Development
 

@@ -1,5 +1,13 @@
 import { OpenCloudSpaces, type FileDownload, type UploadOptions, type ResourceMetadata } from "open-cloud-spaces";
 const spaces = new OpenCloudSpaces({ base_url: "https://example.invalid", user: "admin", token: "token", space: "space" });
+const stats = await spaces.stats();
+if (stats.success) {
+  const data: import("open-cloud-spaces").SpaceStats = stats.data;
+  const totalFiles: number = data.statistics.totalFiles;
+  const totalBytes: number | null = data.storage.totalBytes;
+  const images: import("open-cloud-spaces").FileTypeStats = data.fileTypes.images;
+  void [totalFiles, totalBytes, images];
+}
 void spaces.folder.exists("folder");
 void spaces.folder.create("folder");
 void spaces.folder.rename("folder", "new-folder");

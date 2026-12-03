@@ -79,6 +79,29 @@ export interface FolderListData {
   items: FolderListItem[];
 }
 
+export interface FileTypeStats {
+  count: number;
+  /** Null if any file in this category has an unavailable size, or the sum is unsafe. */
+  sizeBytes: number | null;
+}
+
+export interface SpaceStats {
+  spaceId: string;
+  spaceName: string | null;
+  spaceType: string | null;
+  lastModified: string | null;
+  storage: {
+    totalBytes: number | null;
+    usedBytes: number | null;
+    remainingBytes: number | null;
+    usagePercentage: number | null;
+    status: string | null;
+  };
+  statistics: { totalFiles: number; totalFolders: number };
+  fileTypes: Record<"images" | "videos" | "documents" | "audio" | "archives" | "others", FileTypeStats>;
+  lastSyncedAt: string;
+}
+
 /** Metadata derived from a download response, without a second request. */
 export interface FileMetadata {
   name: string;

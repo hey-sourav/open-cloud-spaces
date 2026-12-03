@@ -11,6 +11,8 @@ export type {
   ExistsData,
   FolderListData,
   FolderListItem,
+  SpaceStats,
+  FileTypeStats,
   FileDownload,
   FileMetadata,
   ResourceMetadata,

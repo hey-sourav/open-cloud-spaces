@@ -24,8 +24,10 @@ import {
   type ExistsData,
   type FolderListData,
   type ResourceMetadata,
+  type SpaceStats,
 } from "./result.js";
 import { existsResult, listResult, mutationResult } from "./webdav.js";
+import { fileCategory, statsResult } from "./stats.js";
 
 function responseContentType(headers: AxiosResponse["headers"]): string {
   if (headers instanceof AxiosHeaders)
@@ -66,14 +68,17 @@ export class OpenCloudSpaces {
   private client: AxiosInstance;
   public folder: OpenCloudFolder;
   public file: OpenCloudFile;
+  public readonly rejectUnauthorized: boolean;
   constructor(
     private apiKey: {
       base_url: string;
       user: string;
       token: string;
       space: string;
+      rejectUnauthorized?: boolean;
     },
   ) {
+    this.rejectUnauthorized = this.apiKey.rejectUnauthorized ?? true;
     this.client = axios.create({
       baseURL: this.apiKey.base_url,
       // Decode metadata centrally, preserving JSON null/numbers and XML charsets.
@@ -82,8 +87,12 @@ export class OpenCloudSpaces {
         username: this.apiKey.user,
         password: this.apiKey.token,
       },
+      timeout: 30000,
+      maxRedirects: 0,
+      maxContentLength: 5242880,
+      maxBodyLength: 5242880,
       httpsAgent: new https.Agent({
-        rejectUnauthorized: false, // Local development only
+        rejectUnauthorized: this.rejectUnauthorized,
       }),
     });
     this.client.interceptors.response.use(
@@ -112,6 +121,65 @@ export class OpenCloudSpaces {
     );
     this.folder = new OpenCloudFolder(this.client, this.apiKey.space);
     this.file = new OpenCloudFile(this.client, this.apiKey.space);
+  }
+
+  /** Read quota and recursively count the configured space's files and folders. */
+  async stats(): Promise<OpenCloudResult<SpaceStats>> {
+    const result = await execute(
+      this.client,
+      {
+        method: "GET",
+        url: `/graph/v1.0/drives/${encodeURIComponent(this.apiKey.space)}`,
+        // Explicitly opt out of the binary-download interceptor branch.
+        responseType: "text",
+        headers: { Accept: "application/json" },
+      },
+      (response) => statsResult(response, this.apiKey.space),
+    );
+    if (!result.success) return result;
+
+    const pending = [""];
+    for (let index = 0; index < pending.length; index++) {
+      const listing = await this.folder.list(pending[index]!);
+      if (!listing.success)
+        return {
+          ...listing,
+          warnings: [...result.warnings, ...listing.warnings],
+        };
+      result.warnings.push(...listing.warnings);
+      for (const item of listing.data.items) {
+        if (item.type === "folder") {
+          result.data.statistics.totalFolders++;
+          pending.push(item.path);
+        } else {
+          result.data.statistics.totalFiles++;
+          const category = fileCategory(item.mimeType);
+          const bucket = result.data.fileTypes[category];
+          bucket.count++;
+          if (item.size === null) {
+            bucket.sizeBytes = null;
+            result.warnings.push({
+              code: "PROPERTY_UNAVAILABLE",
+              message: `Size unavailable for '${item.path}'; category byte total is unknown.`,
+              status: listing.status,
+              property: `fileTypes.${category}.sizeBytes`,
+            });
+          } else if (bucket.sizeBytes !== null) {
+            const sum = bucket.sizeBytes + item.size;
+            bucket.sizeBytes = Number.isSafeInteger(sum) ? sum : null;
+            if (bucket.sizeBytes === null)
+              result.warnings.push({
+                code: "INVALID_PROPERTY_VALUE",
+                message: "Category byte total exceeds safe integer precision.",
+                status: listing.status,
+                property: `fileTypes.${category}.sizeBytes`,
+              });
+          }
+        }
+      }
+    }
+    result.data.lastSyncedAt = new Date().toISOString();
+    return result;
   }
 }
 
@@ -209,18 +277,22 @@ class OpenCloudFolder {
   /** List immediate children; an omitted or empty path lists the space root. */
   list(folderPath = ""): Promise<OpenCloudResult<FolderListData>> {
     const path = resourcePath(this.space, folderPath) + "/";
-    return execute(this.client, {
-      method: "PROPFIND",
-      url: path,
-      headers: { Depth: "1", "Content-Type": "application/xml" },
-      data: `<?xml version="1.0" encoding="UTF-8"?>
+    return execute(
+      this.client,
+      {
+        method: "PROPFIND",
+        url: path,
+        headers: { Depth: "1", "Content-Type": "application/xml" },
+        data: `<?xml version="1.0" encoding="UTF-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
   <d:prop>
     <oc:fileid/><d:displayname/><d:resourcetype/><d:getcontentlength/>
     <d:getcontenttype/><d:getlastmodified/><d:getetag/><oc:permissions/><oc:size/>
   </d:prop>
 </d:propfind>`,
-    }, (response) => listResult(response, path, resourcePath(this.space, "")));
+      },
+      (response) => listResult(response, path, resourcePath(this.space, "")),
+    );
   }
 
   exists(folderName: string): Promise<OpenCloudResult<ExistsData>> {
@@ -256,7 +328,7 @@ class OpenCloudFolder {
       (newName ?? folderName).split("/").filter(Boolean).at(-1) ?? "";
     const headers =
       method === "MOVE"
-        ? { Destination: destination, "Content-Length": "0" }
+        ? { Destination: destination, Overwrite: "F", "Content-Length": "0" }
         : method === "MKCOL"
           ? { "Content-Length": "0" }
           : {};
@@ -330,7 +402,12 @@ class OpenCloudFile {
       if (failed) return failed;
     }
     const result = await this.change(
-      "PUT", destination, fileName, undefined, buffer, overwrite,
+      "PUT",
+      destination,
+      fileName,
+      undefined,
+      buffer,
+      overwrite,
     );
     if (!overwrite && !result.success && result.status === 412) {
       return {
@@ -372,7 +449,10 @@ class OpenCloudFile {
             code: "RESOURCE_TYPE_MISMATCH",
             message: `Expected a folder at '${spaceRelativePath(path)}'.`,
             retryable: false,
-            details: { expected: "folder", actual: found.data.resource?.type ?? null },
+            details: {
+              expected: "folder",
+              actual: found.data.resource?.type ?? null,
+            },
           },
         };
       }
@@ -443,7 +523,7 @@ class OpenCloudFile {
         : resourcePath(this.space, parentFolder, newName);
     const headers =
       method === "MOVE"
-        ? { Destination: destination, "Content-Length": "0" }
+        ? { Destination: destination, Overwrite: "F", "Content-Length": "0" }
         : method === "PUT"
           ? {
               "Content-Length": String(content!.length),

@@ -6,3 +6,5 @@ void spaces.folder.create("folder");
 void spaces.file.exists(123);
 const listing: Promise<sdk.OpenCloudResult<sdk.FolderListData>> = spaces.folder.list();
 void listing;
+const stats: Promise<sdk.OpenCloudResult<sdk.SpaceStats>> = spaces.stats();
+void stats;
