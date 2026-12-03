@@ -9,6 +9,8 @@ export type {
   OpenCloudErrorDetails,
   OpenCloudWarning,
   ExistsData,
+  FolderListData,
+  FolderListItem,
   FileDownload,
   FileMetadata,
   ResourceMetadata,

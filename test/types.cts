@@ -4,3 +4,5 @@ void spaces.file.read("folder/file");
 void spaces.folder.create("folder");
 // @ts-expect-error File names must be strings.
 void spaces.file.exists(123);
+const listing: Promise<sdk.OpenCloudResult<sdk.FolderListData>> = spaces.folder.list();
+void listing;

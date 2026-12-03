@@ -22,9 +22,10 @@ import {
   type OpenCloudFailure,
   type ResourceChange,
   type ExistsData,
+  type FolderListData,
   type ResourceMetadata,
 } from "./result.js";
-import { existsResult, mutationResult } from "./webdav.js";
+import { existsResult, listResult, mutationResult } from "./webdav.js";
 
 function responseContentType(headers: AxiosResponse["headers"]): string {
   if (headers instanceof AxiosHeaders)
@@ -204,6 +205,23 @@ class OpenCloudFolder {
     private client: AxiosInstance,
     private space: string,
   ) {}
+
+  /** List immediate children; an omitted or empty path lists the space root. */
+  list(folderPath = ""): Promise<OpenCloudResult<FolderListData>> {
+    const path = resourcePath(this.space, folderPath) + "/";
+    return execute(this.client, {
+      method: "PROPFIND",
+      url: path,
+      headers: { Depth: "1", "Content-Type": "application/xml" },
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:prop>
+    <oc:fileid/><d:displayname/><d:resourcetype/><d:getcontentlength/>
+    <d:getcontenttype/><d:getlastmodified/><d:getetag/><oc:permissions/><oc:size/>
+  </d:prop>
+</d:propfind>`,
+    }, (response) => listResult(response, path, resourcePath(this.space, "")));
+  }
 
   exists(folderName: string): Promise<OpenCloudResult<ExistsData>> {
     return propfind(this.client, this.space, folderName).then((result) =>

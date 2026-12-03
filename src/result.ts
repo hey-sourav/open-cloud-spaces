@@ -60,6 +60,25 @@ export interface ExistsData {
   resource: ResourceMetadata | null;
 }
 
+export interface FolderListItem {
+  id: string | null;
+  name: string;
+  type: "folder" | "file";
+  /** Decoded path from the space root; folders end with a slash. */
+  path: string;
+  size: number | null;
+  mimeType: string | null;
+  etag: string | null;
+  lastModified: string | null;
+  permissions: string | null;
+}
+
+export interface FolderListData {
+  /** Decoded directory path, with leading and trailing slashes. */
+  path: string;
+  items: FolderListItem[];
+}
+
 /** Metadata derived from a download response, without a second request. */
 export interface FileMetadata {
   name: string;

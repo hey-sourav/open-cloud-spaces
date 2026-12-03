@@ -219,6 +219,103 @@ to detect a negative check.
 
 ### Folder methods
 
+#### `folder.list(path?): Promise<OpenCloudResult<FolderListData>>`
+
+Lists the immediate files and folders in a directory using `PROPFIND` with
+`Depth: 1`. Omit the path or pass `""` or `"/"` to list the space root.
+The current directory itself is excluded.
+
+```ts
+// Root directory: these calls are equivalent.
+await spaces.folder.list();
+await spaces.folder.list("");
+await spaces.folder.list("/");
+
+// Nested directories accept paths with or without surrounding slashes.
+const result = await spaces.folder.list("/Documents/");
+if (result.success) {
+  console.log(result.data.path); // "/Documents/"
+  for (const item of result.data.items) {
+    console.log(item.name, item.type, item.size, item.mimeType);
+  }
+} else {
+  console.error(result.error.message);
+}
+```
+
+`data` contains `{ path, items }`. Each item includes `id`, `name`, `type`,
+`path`, `size`, `mimeType`, `etag`, `lastModified`, and `permissions`.
+Listing paths are decoded, start with `/`, and end with `/` for folders.
+Pass them directly to client methods; do not URL-encode them first.
+Unavailable metadata is `null`. Each item's `type` is `"file"` or `"folder"`;
+if the server omits the resource type, the listing returns `INVALID_RESPONSE`.
+Empty directories return `items: []`. Missing directories return
+a `NOT_FOUND` failure, and file targets return `RESOURCE_TYPE_MISMATCH`.
+Authentication uses the client's configured credentials.
+
+Example response for `/Documents/`:
+
+```json
+{
+  "success": true,
+  "status": 207,
+  "data": {
+    "path": "/Documents/",
+    "items": [
+      {
+        "id": "FOLDER_ID",
+        "name": "Images",
+        "type": "folder",
+        "path": "/Documents/Images/",
+        "size": 204800,
+        "mimeType": null,
+        "etag": null,
+        "lastModified": null,
+        "permissions": "R"
+      },
+      {
+        "id": "FILE_ID",
+        "name": "profile.png",
+        "type": "file",
+        "path": "/Documents/profile.png",
+        "size": 102400,
+        "mimeType": "image/png",
+        "etag": "\"v1\"",
+        "lastModified": null,
+        "permissions": "R"
+      }
+    ]
+  },
+  "error": null,
+  "warnings": [],
+  "requestId": null
+}
+```
+
+Use `type` to choose a folder or file icon in your frontend. On a folder click,
+pass its `path` back to `list()` to load that directory:
+
+```ts
+import type { FolderListItem } from "open-cloud-spaces";
+
+async function onFolderClick(item: FolderListItem) {
+  if (item.type !== "folder") return;
+
+  const result = await spaces.folder.list(item.path);
+  if (!result.success) {
+    console.error(result.error.message);
+    return;
+  }
+
+  // Render result.data.items and use result.data.path as the current directory.
+  return result.data;
+}
+```
+
+Names containing spaces, Unicode, `#`, or `%` are encoded automatically in
+requests. Folder sizes use `oc:size` when available; file sizes use
+`getcontentlength`, with `oc:size` as a fallback. Sizes are in bytes.
+
 #### `folder.exists(path): Promise<OpenCloudResult<ExistsData>>`
 
 Checks whether a **folder** exists at `path`.
@@ -576,6 +673,8 @@ import type {
   OpenCloudErrorDetails,
   OpenCloudWarning,
   ExistsData,
+  FolderListData,
+  FolderListItem,
   FileDownload,
   FileMetadata,
   ResourceMetadata,

@@ -22,6 +22,7 @@ have completed before a connection failed, so reconcile their state first.
 | Method | Successful data |
 | --- | --- |
 | `folder.exists`, `file.exists` | `{ exists, resource }`; absence or the other resource kind returns `{ exists: false, resource: null }` successfully |
+| `folder.list` | `{ path, items }`; immediate children only, excluding the directory itself. Listing paths are decoded with leading slashes and trailing slashes for folders. Items include `id`, `name`, `type`, `path`, `size`, `mimeType`, `etag`, `lastModified`, and `permissions`. |
 | `file.stat` | File `ResourceMetadata` directly in `data`; absence returns a `NOT_FOUND` failure |
 | `folder.create`, `folder.rename`, `folder.delete` | `{ name, path, type: "folder", previousPath, body }` |
 | `file.upload`, `file.rename`, `file.delete` | `{ name, path, type: "file", previousPath, body }` |

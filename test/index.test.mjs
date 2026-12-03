@@ -343,3 +343,122 @@ test("download metadata degrades gracefully for extensionless files and bare con
   assert.equal(resource.size, 0);
   for (const key of ["id", "etag", "lastModified"]) assert.equal(resource[key], null);
 });
+
+function listingEntry(href, properties = '<d:resourcetype/>', extra = '') {
+  return `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${properties}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>${extra}</d:response>`;
+}
+function listingBody(entries) {
+  return `<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">${entries}</d:multistatus>`;
+}
+
+test("folder.list requests Depth 1 and returns immediate files and folders without self", async () => {
+  const spaces = client();
+  const root = '/dav/spaces/space%24root/Documents';
+  const calls = uploadServer(spaces, () => ({ status: 207, data: listingBody(
+    listingEntry(`${root}/Images/`, '<oc:fileid>00123</oc:fileid><d:resourcetype><d:collection/></d:resourcetype><oc:size>204800</oc:size>') +
+    listingEntry(`${root}/`, '<d:resourcetype><d:collection/></d:resourcetype>') +
+    listingEntry(`https://example.invalid${root}/profile%20%23%25.png`, '<oc:fileid>FILE_ID</oc:fileid><d:displayname>My picture</d:displayname><d:resourcetype/><d:getcontentlength>102400</d:getcontentlength><d:getcontenttype>image/png</d:getcontenttype><d:getetag>&quot;v1&quot;</d:getetag><d:getlastmodified>Thu, 03 Dec 2026 00:00:00 GMT</d:getlastmodified><oc:permissions>R</oc:permissions>')
+  ) }));
+  const result = await spaces.folder.list('/Documents/');
+  assert.equal(result.success, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, root + '/');
+  assert.equal(calls[0].method, 'propfind');
+  assert.equal(calls[0].headers.get('Depth'), '1');
+  assert.equal(calls[0].headers.get('Content-Type'), 'application/xml');
+  for (const property of ['oc:fileid', 'd:displayname', 'd:resourcetype', 'd:getcontentlength', 'd:getcontenttype', 'd:getlastmodified', 'd:getetag', 'oc:permissions', 'oc:size']) assert.ok(calls[0].data.includes(`<${property}/>`));
+  assert.deepEqual(result.data, { path: '/Documents/', items: [
+    { id: '00123', name: 'Images', type: 'folder', path: '/Documents/Images/', size: 204800, mimeType: null, etag: null, lastModified: null, permissions: null },
+    { id: 'FILE_ID', name: 'My picture', type: 'file', path: '/Documents/profile #%.png', size: 102400, mimeType: 'image/png', etag: '"v1"', lastModified: 'Thu, 03 Dec 2026 00:00:00 GMT', permissions: 'R' },
+  ] });
+});
+
+test("folder.list supports root, empty folders, Unicode paths and alternative namespaces", async () => {
+  const spaces = client();
+  for (const path of ['', '/', 'नमस्ते #100%/']) {
+    const calls = uploadServer(spaces, config => ({ status: 207, data: listingBody(listingEntry(config.url, '<d:resourcetype><d:collection/></d:resourcetype>')).replaceAll('d:', 'dav:').replace('xmlns:d=', 'xmlns:dav=') }));
+    const result = await spaces.folder.list(path);
+    assert.equal(result.success, true);
+    assert.deepEqual(result.data, { path: path.startsWith('न') ? '/' + path : '/', items: [] });
+    assert.equal(calls[0].url, '/dav/spaces/space%24root/' + (path.startsWith('न') ? encodeURIComponent('नमस्ते #100%') + '/' : ''));
+  }
+  uploadServer(spaces, () => ({ status: 207, data: listingBody('') }));
+  assert.deepEqual((await spaces.folder.list()).data, { path: '/', items: [] });
+});
+
+test("folder.list preserves property warnings and rejects failed or invalid listings", async () => {
+  const spaces = client();
+  const href = '/dav/spaces/space%24root/file.txt';
+  const unavailable = '<d:propstat><d:prop><d:getcontenttype/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>';
+  uploadServer(spaces, () => ({ status: 207, data: listingBody(listingEntry(href, '<d:resourcetype/><d:getcontentlength>9007199254740992</d:getcontentlength>', unavailable)) }));
+  const result = await spaces.folder.list();
+  assert.equal(result.success, true);
+  assert.equal(result.data.items[0].size, null);
+  assert.equal(result.data.items[0].mimeType, null);
+  assert.deepEqual(result.warnings.map(w => w.code), ['PROPERTY_UNAVAILABLE', 'INVALID_PROPERTY_VALUE']);
+  for (const [status, data, code] of [
+    [404, '', 'NOT_FOUND'], [403, '', 'FORBIDDEN'],
+    [200, '', 'INVALID_RESPONSE'], [207, '<broken>', 'INVALID_RESPONSE'],
+    [207, listingBody(listingEntry('/dav/spaces/other/file')), 'INVALID_RESPONSE'],
+    [207, listingBody(listingEntry(href + '/nested')), 'INVALID_RESPONSE'],
+    [207, listingBody(listingEntry(href) + listingEntry(href)), 'INVALID_RESPONSE'],
+    [207, listingBody('<d:response><d:propstat/></d:response>'), 'INVALID_RESPONSE'],
+    [207, listingBody(listingEntry('/dav/spaces/space%24root/')), 'RESOURCE_TYPE_MISMATCH'],
+    [207, listingBody(`<d:response><d:href>${href}</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>`), 'FORBIDDEN'],
+  ]) {
+    uploadServer(spaces, () => ({ status, data }));
+    const failed = await spaces.folder.list();
+    assert.equal(failed.success, false, data);
+    assert.equal(failed.error.code, code, data);
+  }
+  const calls = uploadServer(spaces, () => ({}));
+  assert.throws(() => spaces.folder.list('a/../b'), TypeError);
+  assert.equal(calls.length, 0);
+});
+
+test("listing paths round trip from root through nested folders and into file reads", async () => {
+  const spaces = client();
+  const folderNames = ['Documents', 'नमस्ते #100% &', 'literal%20name'];
+  const fileName = 'hello #100% & नमस्ते.txt';
+  const calls = uploadServer(spaces, config => {
+    if (config.method === 'get') return { status: 200, data: 'original bytes' };
+    const segments = config.url.split('/').filter(Boolean).slice(3).map(decodeURIComponent);
+    const href = config.url;
+    const self = listingEntry(href, '<d:resourcetype><d:collection/></d:resourcetype>');
+    const childName = folderNames[segments.length];
+    return { status: 207, data: listingBody(self + (childName
+      ? listingEntry(href + encodeURIComponent(childName) + '/', '<d:resourcetype><d:collection/></d:resourcetype><d:getcontentlength>0</d:getcontentlength><oc:size>204800</oc:size>')
+      : listingEntry(href + encodeURIComponent(fileName), '<d:resourcetype/><d:getcontentlength>14</d:getcontentlength>'))) };
+  });
+  for (const root of [undefined, '', '/']) {
+    let path = root;
+    for (let depth = 0; depth <= folderNames.length; depth++) {
+      const result = await spaces.folder.list(path);
+      assert.equal(result.success, true);
+      assert.equal(result.data.items.length, 1);
+      const item = result.data.items[0];
+      const isFolder = depth < folderNames.length;
+      assert.equal(item.type, isFolder ? 'folder' : 'file');
+      assert.equal(item.name, isFolder ? folderNames[depth] : fileName);
+      assert.equal(result.data.path, '/' + folderNames.slice(0, depth).join('/') + (depth ? '/' : ''));
+      assert.equal(item.path, '/' + [...folderNames.slice(0, depth), item.name].join('/') + (isFolder ? '/' : ''));
+      if (isFolder) {
+        assert.equal(item.size, 204800, 'folders use oc:size rather than getcontentlength 0');
+        path = item.path;
+      } else {
+        assert.equal((await spaces.file.read(item.path)).toString(), 'original bytes');
+        assert.equal(calls.at(-1).url, '/dav/spaces/space%24root/' + [...folderNames, fileName].map(encodeURIComponent).join('/'));
+      }
+    }
+  }
+});
+
+test("listing type is always file or folder, with a failure when type is unavailable", async () => {
+  const spaces = client();
+  for (const props of ['<d:displayname>unknown</d:displayname>', '']) {
+    uploadServer(spaces, () => ({ status: 207, data: listingBody(listingEntry('/dav/spaces/space%24root/unknown', props)) }));
+    const result = await spaces.folder.list();
+    assert.equal(result.success, false);
+    assert.equal(result.error.code, 'INVALID_RESPONSE');
+  }
+});

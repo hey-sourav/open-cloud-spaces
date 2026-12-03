@@ -1,6 +1,6 @@
 import type { AxiosResponse } from "axios";
 import type { JsonData, JsonValue } from "./response.js";
-import { failure, httpFailure, success, type ExistsData, type OpenCloudResult, type OpenCloudWarning, type ResourceMetadata, type ResourceChange } from "./result.js";
+import { failure, httpFailure, success, type ExistsData, type FolderListData, type OpenCloudResult, type OpenCloudWarning, type ResourceMetadata, type ResourceChange } from "./result.js";
 
 type ObjectValue = { [key: string]: JsonValue };
 type Namespaces = Record<string, string>;
@@ -84,6 +84,11 @@ export function existsResult(response: AxiosResponse<JsonData>, path: string, na
   const matching = entries.filter((entry) => canonical(text(first(entry.value, "href", entry.namespaces)?.value) ?? "") === canonical(path));
   const selected = entries.length === 1 ? entries[0] : matching.length === 1 ? matching[0] : undefined;
   if (!selected) return invalid("WebDAV response does not identify the requested resource.");
+  return metadataResult(response, selected, name, relativePath);
+}
+
+function metadataResult(response: AxiosResponse<JsonData>, selected: Element, name: string, relativePath: string): OpenCloudResult<ExistsData> {
+  const invalid = (reason: string) => failure(response, "INVALID_RESPONSE", reason, response.data);
   const scope = selected.namespaces;
   const resourceStatus = status(first(selected.value, "status", scope)?.value);
   if (resourceStatus === 404) return success(response, { exists: false, resource: null });
@@ -128,7 +133,9 @@ export function existsResult(response: AxiosResponse<JsonData>, path: string, na
   }
   const resourceType = property("resourcetype");
   const kind = resourceType ? (first(resourceType.value, "collection", resourceType.namespaces) ? "folder" : "file") : "unknown";
-  const size = bytes(text(property("getcontentlength")?.value) ?? text(property("size", "http://owncloud.org/ns")?.value));
+  const contentLength = bytes(text(property("getcontentlength")?.value));
+  const owncloudSize = bytes(text(property("size", "http://owncloud.org/ns")?.value));
+  const size = kind === "folder" ? owncloudSize ?? contentLength : contentLength ?? owncloudSize;
   if (kind === "unknown") warnings.push({ code: "MISSING_RESOURCE_TYPE", message: "The server did not provide the resource type.", status: null, property: "resourcetype" });
   if (size === null && (property("getcontentlength") || property("size", "http://owncloud.org/ns"))) {
     warnings.push({ code: "INVALID_PROPERTY_VALUE", message: "Resource size is unavailable or outside safe numeric precision.", status: null, property: "size" });
@@ -137,11 +144,71 @@ export function existsResult(response: AxiosResponse<JsonData>, path: string, na
     name: text(property("displayname")?.value) ?? name,
     path: relativePath,
     type: kind,
-    id: text(property("id", "http://owncloud.org/ns")?.value),
+    id: text(property("fileid", "http://owncloud.org/ns")?.value) ?? text(property("id", "http://owncloud.org/ns")?.value),
     size,
     etag: text(property("getetag")?.value),
     lastModified: text(property("getlastmodified")?.value),
     contentType: text(property("getcontenttype")?.value),
   };
   return success(response, { exists: true, resource }, warnings);
+}
+
+/** Compare decoded segments independently, preserving literal percent characters. */
+function hrefSegments(href: string): string[] | null {
+  try {
+    const segments = new URL(href, "https://dav.invalid").pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    return segments.some((part) => part.includes("/") || part === "." || part === "..") ? null : segments;
+  } catch { return null; }
+}
+
+export function listResult(response: AxiosResponse<JsonData>, path: string, spaceRoot: string): OpenCloudResult<FolderListData> {
+  const invalid = (reason: string) => failure(response, "INVALID_RESPONSE", reason, response.data);
+  if (response.status !== 207) return invalid("Expected a WebDAV 207 response for a folder listing.");
+  const roots = children(response.data, "multistatus", {});
+  if (roots.length !== 1) return invalid("OpenCloud returned an unrecognized WebDAV response structure.");
+  const root = roots[0]!;
+  const parent = hrefSegments(path)!;
+  const space = hrefSegments(spaceRoot)!;
+  const folderPath = "/" + parent.slice(space.length).join("/") + (parent.length > space.length ? "/" : "");
+  const items: FolderListData["items"] = [];
+  const warnings: OpenCloudWarning[] = [];
+  const seen = new Set<string>();
+  for (const entry of children(root.value, "response", root.namespaces)) {
+    const href = text(first(entry.value, "href", entry.namespaces)?.value);
+    const segments = href ? hrefSegments(href) : null;
+    if (!segments) return invalid("WebDAV listing contains an invalid or missing resource href.");
+    const key = JSON.stringify(segments);
+    if (seen.has(key)) return invalid("WebDAV listing contains duplicate resources.");
+    seen.add(key);
+    if (!parent.every((part, index) => segments[index] === part) || segments.length < parent.length || segments.length > parent.length + 1) {
+      return invalid("WebDAV listing contains a resource outside the requested directory's immediate children.");
+    }
+    const self = segments.length === parent.length;
+    const relative = segments.slice(space.length).map(encodeURIComponent).join("/");
+    const parsed = metadataResult(response, entry, segments.at(-1) ?? "", relative);
+    if (!parsed.success) return parsed;
+    warnings.push(...parsed.warnings);
+    const resource = parsed.data.resource;
+    if (!resource) return invalid("A resource in the WebDAV listing could not be found.");
+    if (resource.type === "unknown") return invalid("WebDAV listing is missing the resource type; file or folder could not be determined.");
+    if (self) {
+      if (resource.type === "file") return failure(response, "RESOURCE_TYPE_MISMATCH", "Expected a folder, but the server reported a file.", { expected: "folder", actual: "file" });
+      continue;
+    }
+    let permissions: string | null = null;
+    for (const group of children(entry.value, "propstat", entry.namespaces)) {
+      const code = status(first(group.value, "status", group.namespaces)?.value);
+      const prop = first(group.value, "prop", group.namespaces);
+      if (code !== null && code >= 200 && code < 300 && prop) {
+        permissions = text(first(prop.value, "permissions", prop.namespaces, "http://owncloud.org/ns")?.value) ?? permissions;
+      }
+    }
+    items.push({
+      id: resource.id, name: resource.name, type: resource.type,
+      path: folderPath + segments.at(-1)! + (resource.type === "folder" ? "/" : ""),
+      size: resource.size, mimeType: resource.contentType,
+      etag: resource.etag, lastModified: resource.lastModified, permissions,
+    });
+  }
+  return success(response, { path: folderPath, items }, warnings);
 }

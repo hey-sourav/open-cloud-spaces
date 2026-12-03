@@ -57,3 +57,19 @@ if (created.success) {
   const path: string = created.data.path;
   void path;
 }
+
+const listing = await spaces.folder.list("folder");
+if (listing.success) {
+  const data: import("open-cloud-spaces").FolderListData = listing.data;
+  const item: import("open-cloud-spaces").FolderListItem | undefined = data.items[0];
+  void item;
+}
+void spaces.folder.list();
+// @ts-expect-error Folder listing paths must be strings.
+void spaces.folder.list(123);
+if (listing.success) {
+  for (const item of listing.data.items) {
+    const kind: "file" | "folder" = item.type;
+    void kind;
+  }
+}
