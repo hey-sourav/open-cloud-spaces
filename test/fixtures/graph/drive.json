@@ -1,0 +1,5 @@
+{
+  "id": "space",
+  "name": "Documents",
+  "quota": { "total": 1000, "used": 250, "remaining": 750, "state": "normal" }
+}

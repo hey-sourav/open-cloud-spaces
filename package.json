@@ -1,6 +1,6 @@
 {
   "name": "open-cloud-spaces",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "A JavaScript and TypeScript client for communicating with the Open Cloud Spaces API.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -37,11 +37,14 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test test/index.test.mjs test/response.test.mjs test/result.test.mjs && tsc -p test/tsconfig.json",
-    "check": "npm run typecheck && npm test",
+    "test": "npm run build && node --test test/unit/*/*.test.mjs && tsc -p test/tsconfig.json",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm test",
     "prepack": "npm run build",
     "prepublishOnly": "npm run check",
-    "test:integration": "npm run build && node --test test/open-cloud-spaces.integration.test.mjs"
+    "test:integration": "npm run build && node --test test/integration/opencloud-spaces.test.mjs",
+    "lint": "eslint src tsup.config.ts",
+    "format": "prettier --write src test tsup.config.ts eslint.config.js package.json .prettierrc.json",
+    "format:check": "prettier --check src test tsup.config.ts eslint.config.js package.json .prettierrc.json"
   },
   "keywords": [
     "open-cloud-spaces",
@@ -58,9 +61,13 @@
     "access": "public"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.6",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.2",
     "tsup": "^9.0.0",
-    "typescript": "^6.0.3"
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.75.0"
   },
   "dependencies": {
     "@nodable/entities": "^3.1.0",

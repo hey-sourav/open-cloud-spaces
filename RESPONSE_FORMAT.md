@@ -26,12 +26,14 @@ have completed before a connection failed, so reconcile their state first.
 | `file.stat` | File `ResourceMetadata` directly in `data`; absence returns a `NOT_FOUND` failure |
 | `folder.create`, `folder.rename`, `folder.delete` | `{ name, path, type: "folder", previousPath, body }` |
 | `file.upload`, `file.rename`, `file.delete` | `{ name, path, type: "file", previousPath, body }` |
+| `file.download` | Standard result containing `{ bytes: Buffer, resource: FileMetadata }`; successful data is not JSON-only |
 | `file.read` | Original Node.js Buffer directly (the deliberate exception) |
 | `file.read` with `{ withMetadata: true }` | `{ bytes, resource }`, metadata taken from response headers |
 
 `file.upload()` accepts optional booleans `overwrite` (default `true`) and
-`ensureDestination` (default `false`). With `overwrite: false`, a conditional PUT
-prevents replacing an existing target; HTTP 412 becomes `FILE_ALREADY_EXISTS`
+`ensureDestination` (default `false`). With `overwrite: false`, a metadata lookup rejects existing targets before PUT,
+and `If-None-Match: *` is also sent. A lookup conflict reports `FILE_ALREADY_EXISTS`
+with its lookup status (usually 207). HTTP 412 becomes `FILE_ALREADY_EXISTS`
 while preserving the status, request ID, and server error details. Other methods
 retain the generic `PRECONDITION_FAILED` code for HTTP 412.
 
@@ -40,7 +42,7 @@ created before uploading. Existing folders are reused. A non-folder in the path
 returns `RESOURCE_TYPE_MISMATCH`; folder lookup or creation failures are returned
 without attempting the upload. Folders created before a later failure remain.
 
-`path` is the URL-encoded path relative to the space root, with no leading or
+Outside folder listings, `path` is the URL-encoded path relative to the space root, with no leading or
 trailing slash (for example `Reports/hello.txt`). The space root is `""`.
 The dynamic `/dav/spaces/<space-id>` prefix is never included in public path fields. `previousPath` is set only on rename. `body`
 preserves converted server data, including unknown fields, and is normally `{}`
@@ -89,11 +91,23 @@ when absence is reported by a resource-level `404` inside multi-status.
 `NOT_FOUND` for missing files. `file.delete()` and `folder.delete()` return a
 `NOT_FOUND` failure when the server reports absence.
 
-HTTP and network failures resolve to failure results for JSON methods. Failed
+All input paths are decoded. Folder listing paths can be passed directly to other
+methods; encoded metadata/mutation paths must be decoded per segment first.
+Literal percent signs in inputs are encoded exactly once for requests.
+
+Creating, deleting, or renaming the space root returns
+`ROOT_OPERATION_NOT_ALLOWED` with `status: null` and no request. Invalid names
+(traversal, backslashes, control characters, or multi-segment filenames) throw
+`TypeError` before requests or destination folder creation. Delete and rename
+perform a metadata lookup first and require a known matching resource type;
+unknown and different types produce `RESOURCE_TYPE_MISMATCH`. These lookups
+cannot eliminate races with concurrent server changes.
+
+HTTP and network failures resolve to failure results for JSON methods and `file.download()`. Failed
 `file.read()` calls reject with exported `OpenCloudError`: use `error.result`
 for the same JSON failure shape, or `error.status`/`error.code` for quick checks.
-Successful reads return the exact bytes for every file type and size, with no
-options needed. A read whose target turns out to be a collection rejects with
+Successful reads and downloads return exact bytes up to the configured
+`maxContentLength` (5 MiB by default). `timeout` and `maxBodyLength` are also configurable. A read whose target turns out to be a collection rejects with
 `RESOURCE_TYPE_MISMATCH` rather than returning the directory listing bytes. Invalid arguments and unexpected programming errors still throw;
 they are not disguised as network failures.
 
@@ -220,7 +234,8 @@ fields, entities/CDATA/mixed text, malformed bodies, encodings, limits, unsafe
 values, HTTP-error preservation, binary bypass, ESM/CommonJS consumers,
 concurrent calls and 300 deterministic malformed-body variations.
 `npm run test:integration` verifies the actual OpenCloud server with ordinary and
-special-character names. Its test resources remain preserved for inspection.
+special-character names. Its uniquely named test resources are cleaned up afterward; set
+`OPENCLOUD_KEEP_TEST_RESOURCES=true` to retain them for inspection.
 
 These checks cover documented behavior and regressions; they cannot guarantee
 compatibility with every future server schema or every possible malformed input.

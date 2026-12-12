@@ -1,0 +1,6 @@
+export const DEFAULT_TIMEOUT_MS = 30_000;
+export const DEFAULT_MAX_CONTENT_LENGTH = 5 * 1024 * 1024;
+export const DEFAULT_MAX_BODY_LENGTH = 5 * 1024 * 1024;
+export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+export const MAX_RESPONSE_DEPTH = 128;
+export const MAX_RESPONSE_NODES = 100_000;
